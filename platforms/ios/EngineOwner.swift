@@ -1,6 +1,6 @@
 /**
  * [INPUT]: NodeMobile C入口、私有 RuntimeConfig/state/browser 请求租约与 UIKit 前后台
- * [OUTPUT]: 单次 Node启动、唯一代次/恢复任务、已验证 ready、浏览器请求与无内容Debug渲染证据
+ * [OUTPUT]: 单次 Node启动、唯一代次/恢复任务、已验证 ready、系统浏览器交接与无内容Debug渲染证据
  * [POS]: iOS 引擎唯一 owner；supervisor 仅串行替换 Worker，页面由 WorkspaceController 持有
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -216,27 +216,19 @@ final class EngineOwner {
             guard let event = RuntimeFiles.read(file), event["generation"] as? String == generation, let id = event["id"] as? String, UUID(uuidString: id) != nil,
                   file.lastPathComponent == "browser-" + id + ".request", !requests.contains(id), let kind = event["kind"] as? String,
                   let deadline = event["deadline"] as? Double, deadline > Date().timeIntervalSince1970 * 1000,
-                  deadline <= Date().timeIntervalSince1970 * 1000 + 120000 else { continue }
+                  deadline <= Date().timeIntervalSince1970 * 1000 + 30000 else { continue }
             requests.insert(id)
             let expected = generation
-            let reply: (Bool, [String: Any]?) -> Void = { [weak self] ok, data in
+            let reply: (Bool) -> Void = { [weak self] ok in
                 guard let self, self.generation == expected, self.runDirectory == run, !self.stopping,
                       deadline > Date().timeIntervalSince1970 * 1000, RuntimeFiles.manager.fileExists(atPath: file.path) else { return }
                 var result: [String: Any] = ["generation": expected, "ok": ok]
-                if let data { result["data"] = data }
-                if !ok { result["error"] = ["code": "unavailable", "message": "Native operation is unavailable on this iOS host"] }
+                if !ok { result["error"] = ["code": "unavailable", "message": "System browser unavailable"] }
                 try? RuntimeFiles.write(result, to: run.appendingPathComponent("browser-" + id + ".response"))
             }
-            if kind == "capabilities" {
-                reply(true, ["protocol": 1, "platform": "ios", "operations": ["device_info"]])
-            } else if kind == "device-info", active {
-                let device = UIDevice.current
-                device.isBatteryMonitoringEnabled = true
-                reply(true, ["platform": "ios", "osVersion": device.systemVersion, "manufacturer": "Apple", "model": device.model,
-                             "batteryPercent": device.batteryLevel < 0 ? -1 : Int(device.batteryLevel * 100), "charging": device.batteryState == .charging || device.batteryState == .full])
-            } else if kind == "browser", let raw = event["url"] as? String, let url = URL(string: raw), ["http", "https"].contains(url.scheme ?? ""), url.host != nil, url.user == nil, url.password == nil, active {
-                onBrowser?(url) { reply($0, nil) }
-            } else { reply(false, nil) }
+            if kind == "browser", let raw = event["url"] as? String, let url = URL(string: raw), ["http", "https"].contains(url.scheme ?? ""), url.host != nil, url.user == nil, url.password == nil, active {
+                onBrowser?(url, reply)
+            } else { reply(false) }
         }
     }
     #if DEBUG

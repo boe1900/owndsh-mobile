@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # [INPUT]: versions.json 基础版本与工具锁、构建编号、npm lock、经核验的 Android SDK/NDK、JDK、NSH AAR 和图标资源
-# [OUTPUT]: 经过恢复/浏览器租约/原生授权回归的 arm64 APK、SHA256、统一版本 build-info.json 和二进制审计清单
+# [OUTPUT]: 经过恢复/浏览器租约/系统授权回归的 arm64 APK、SHA256、统一版本 build-info.json 和二进制审计清单
 # [POS]: mobile 可复现构建入口；生成资产仅写 build/，直接使用 Android 官方工具避免隐式 Gradle 下载
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, zipfile, tarfile
@@ -116,10 +116,6 @@ run([args.jdk / 'bin/java', '-cp', policy_tests, 'com.owndsh.mobile.BrowserWindo
 run([args.jdk / 'bin/javac', '-source', '8', '-target', '8', '-encoding', 'UTF-8', '-d', policy_tests,
      ROOT / 'platforms/android/src/com/owndsh/mobile/AuthorizationCallback.java', ROOT / 'platforms/android/AuthorizationCallbackTest.java'])
 run([args.jdk / 'bin/java', '-cp', policy_tests, 'com.owndsh.mobile.AuthorizationCallbackTest'])
-run([args.jdk / 'bin/javac', '-source', '8', '-target', '8', '-encoding', 'UTF-8', '-d', policy_tests,
-     ROOT / 'platforms/android/src/com/owndsh/mobile/capabilities/MobileOperation.java',
-     ROOT / 'platforms/android/src/com/owndsh/mobile/capabilities/RequestLease.java', ROOT / 'platforms/android/NativeCapabilitiesTest.java'])
-run([args.jdk / 'bin/java', '-cp', policy_tests, 'com.owndsh.mobile.capabilities.NativeCapabilitiesTest'])
 run([bt / 'd8', '--lib', android, '--min-api', '28', '--output', dex, aar / 'classes.jar', *sorted(classes.rglob('*.class'))])
 shutil.copy2(tools / 'node-mobile/bin/arm64-v8a/libnode.so', libs / 'libnode.so')
 shutil.copy2(aar / 'jni/arm64-v8a/libnsh.so', libs / 'libnsh.so')
@@ -127,7 +123,7 @@ shutil.copy2(ndk / 'sysroot/usr/lib/aarch64-linux-android/libc++_shared.so', lib
 run([ndk / 'bin/aarch64-linux-android28-clang++', '-std=c++20', '-shared', '-fPIC', '-fexceptions', '-frtti', '-O2',
      '-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384', '-Wl,-soname,libowndsh_node.so',
      '-I' + str(tools / 'node-mobile/include/node'), ROOT / 'platforms/android/cpp/node_bridge.cpp',
-     ROOT / 'platforms/android/cpp/image_codec.cpp', '-L' + str(libs), '-lnode', '-llog', '-stdlib=libc++', '-o', libs / 'libowndsh_node.so'])
+     '-L' + str(libs), '-lnode', '-llog', '-stdlib=libc++', '-o', libs / 'libowndsh_node.so'])
 for source, library in [(stage / 'node_modules/@deepseek-ai/node-addon-system/src/flock.c', 'libowndsh_flock.so'), (ROOT / 'platforms/android/cpp/file_publish.c', 'libowndsh_fs.so')]:
     run([ndk / 'bin/aarch64-linux-android28-clang', '-shared', '-fPIC', '-O2', '-DNAPI_VERSION=8', '-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384', '-I' + str(tools / 'node-mobile/include/node'), source, '-L' + str(libs), '-lnode', '-o', libs / library])
 for library in libs.glob('*.so'): run([ndk / 'bin/llvm-strip', '--strip-unneeded', library])

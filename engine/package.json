@@ -4,16 +4,15 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "node": ">=24.9.0"
+    "node": "^24.22.3 || >=26.13.1"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/cordis-plugin-group": "1.1.0",
-    "@deepseek-ai/dsh": "0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "3.19.0",
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/cordis-plugin-group": "1.2.1",
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "3.20.1",
     "@modelcontextprotocol/client": "2.2.0",
-    "@page-agent/page-controller": "1.12.4",
-    "owndsh-plugin": "0.1.0-beta.23",
+    "owndsh-plugin": "file:owndsh-plugin-0.2.3-local.0.tgz",
     "yaml": "2.9.1"
   }
 }

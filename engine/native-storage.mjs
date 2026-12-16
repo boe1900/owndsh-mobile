@@ -1,32 +1,46 @@
 /**
  * [INPUT]: 依赖 宿主显式配置的官方 flock Node-API 库与原子发布原语及 Node fs
- * [OUTPUT]: 提供不覆盖发布适配，并实测锁争用/释放和发布冲突后字节不变
+ * [OUTPUT]: 装载共享文件锁与宿主的排他发布实现，并实测锁争用/释放和发布冲突后字节不变
  * [POS]: mobile 持久化系统调用边界；不替代 DSH SessionWriteLease、JSONL 或 fs 授权语义
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { link, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { getSystemErrorName } from 'node:util';
 import assert from 'node:assert/strict';
+let flockBinding;
 let publication;
-let binding;
-export function configureNativeStorage(config) {
+let publish;
+function loadBinding(path) {
+  const binding = { exports: {} };
+  process.dlopen(binding, path);
+  return binding.exports;
+}
+export async function configureNativeStorage(config) {
   if (publication) throw new Error('Native storage already configured');
-  const flock = { exports: {} };
-  process.dlopen(flock, config.flockPath);
-  globalThis[Symbol.for('owndsh.mobile.flockBinding')] = flock.exports;
+  flockBinding = loadBinding(config.flockPath);
   publication = config.publication;
-  if (publication === 'renameat2') {
-    const module = { exports: {} };
-    process.dlopen(module, config.publishPath);
-    binding = module.exports;
-  }
+  const runtime = publication === 'renameat2'
+    ? (await import('./platform/index.mjs')).installPlatformRuntime(loadBinding(config.publishPath))
+    : { publishExclusive: link };
+  publish = runtime.publishExclusive;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@deepseek-ai/node-addon-system/flock') return { url: import.meta.url, shortCircuit: true };
+      if (specifier === 'node-addon-require-builtin') return { url: new URL('./native-builtin.cjs', import.meta.url).href, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+  return runtime.patch;
+}
+export async function tryLockExclusive(fd) {
+  const errno = await new Promise(resolve => flockBinding.tryLock(fd, resolve));
+  if (errno) throw Object.assign(new Error('Exclusive lock failed'), { code: getSystemErrorName(-errno), errno, syscall: 'flock' });
 }
 export async function publishExclusive(source, target) {
   if (!publication) throw new Error('Native storage is not configured');
-  if (publication === 'link') return link(source, target);
-  const errno = binding.publishExclusive(source, target);
-  if (errno) throw Object.assign(new Error(`${getSystemErrorName(-errno)}: atomic publication failed`), { code: getSystemErrorName(-errno), errno, syscall: 'renameat2' });
+  return publish(source, target);
 }
 export async function verifyNativeStorage(directory) {
   const { tryLockExclusive } = await import('@deepseek-ai/node-addon-system/flock');

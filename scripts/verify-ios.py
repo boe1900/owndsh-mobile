@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-# [INPUT]: 实际iOS app、版本元数据或专用Simulator私有容器
-# [OUTPUT]: 无凭据bundle/runtime报告、真实WebUI/403/200/页面渲染/Worker恢复与锁释放证据
+# [INPUT]: versions.json、实际iOS app、版本元数据或专用Simulator私有容器
+# [OUTPUT]: 无凭据bundle/runtime报告、真实WebUI/401/200/页面渲染/Worker恢复与锁释放证据
 # [POS]: iOS产物和运行验收边界；只操作本脚本创建的模拟器，不触碰已有设备
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import argparse, hashlib, json, pathlib, plistlib, re, subprocess, time, urllib.request, urllib.error, uuid, zipfile
 from payload import native_binary
 
+versions = json.loads((pathlib.Path(__file__).resolve().parents[1] / 'versions.json').read_text())
 p = argparse.ArgumentParser()
 p.add_argument('--app', required=True, type=pathlib.Path)
 p.add_argument('--platform', choices=['device', 'simulator'], required=True)
@@ -87,7 +88,7 @@ def runtime():
                 if value and value.get('phase') == 'ready' and value.get('generation') != exclude: return path.parent, value
             return None
         def inspect(run_directory, state):
-            check(state['node'].startswith('v24.20.0') and state['harness'] == '0.2.2-rc.5' and state['plugin'] == '0.1.0-beta.23', 'runtime version mismatch')
+            check(state['node'].startswith('v' + versions['nodeMobile'].split('-')[0]) and state['harness'] == versions['harness'] and state['plugin'] == versions['ownDshPlugin'], 'runtime version mismatch')
             check(state['nativeStorage'] == 'flock+link', 'native storage gate did not pass')
             origin = state['origin']
             check(re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/?', origin) is not None, 'unexpected origin')
@@ -99,9 +100,9 @@ def runtime():
                 except urllib.error.HTTPError as error: return error.code, error.read()
             status, html = fetch('/', True)
             check(status == 200 and b'__DSH_BOOT__' in html, 'official WebUI did not boot')
-            check(fetch('/enterprise/api/v1/local/status')[0] == 403, 'anonymous API was admitted')
+            check(fetch('/enterprise/api/v1/local/status')[0] == 401, 'anonymous API was admitted')
             status, body = fetch('/enterprise/api/v1/local/status', True)
-            check(status == 200 and json.loads(body)['data']['bundleVersion'] == '0.1.0-beta.23', 'authenticated API failed')
+            check(status == 200 and json.loads(body)['data']['bundleVersion'] == versions['ownDshPlugin'], 'authenticated API failed')
             page = wait_for(lambda: read_json(run_directory / 'page-state.json'), 'WKWebView did not commit')
             check(page['generation'] == state['generation'] and page['committed'] and page['nodeStarts'] == 1, 'stale native page report')
             def rendered():
@@ -129,7 +130,7 @@ def runtime():
         second_run, second = wait_for(lambda: ready(first['generation']), 'Worker did not recover')
         inspect(second_run, second)
         run(['xcrun', 'simctl', 'io', device, 'screenshot', a.output.parent / 'simulator.png'])
-        report['runtime'].update({'ready': True, 'webui_boot': True, 'anonymous': 403, 'authenticated': 200, 'native_storage': 'flock+link', 'page_commit': True, 'page_rendered': True, 'page_rebuild_same_engine': True, 'worker_exit': 77, 'worker_recovery': True, 'lock_released': True, 'node_starts': 1})
+        report['runtime'].update({'ready': True, 'webui_boot': True, 'anonymous': 401, 'authenticated': 200, 'native_storage': 'flock+link', 'page_commit': True, 'page_rendered': True, 'page_rebuild_same_engine': True, 'worker_exit': 77, 'worker_recovery': True, 'lock_released': True, 'node_starts': 1})
     finally:
         subprocess.run(['xcrun', 'simctl', 'shutdown', device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(['xcrun', 'simctl', 'delete', device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

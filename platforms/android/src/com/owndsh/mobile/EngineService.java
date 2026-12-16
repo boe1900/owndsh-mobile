@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 Android Messenger、私有资产、NodeBridge、BrowserWindowLease 和固定授权回调解析器
- * [OUTPUT]: 提供本机附件编解码绑定与代次隔离的私有路由，系统授权浏览器窗口持有有界 started/dataSync 资格
+ * [OUTPUT]: 提供代次隔离的浏览器交接与回调路由，系统授权浏览器窗口持有有界 started/dataSync 资格
  * [POS]: mobile Android 引擎唯一 owner，独立进程中运行 Node；停止即终结进程，重试必须等待 Binder death
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -17,8 +17,6 @@ import android.net.Uri;
 import android.os.*;
 import android.util.Log;
 import org.json.JSONObject;
-import com.owndsh.mobile.capabilities.NativeCapabilities;
-import com.owndsh.mobile.browser.PageBrowser;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -26,7 +24,7 @@ import java.util.*;
 import java.util.zip.ZipInputStream;
 
 public final class EngineService extends Service {
-    static final int ATTACH = 1, STOP = 2, STATE = 3, BROWSER = 4, BROWSER_RESULT = 5, VISIBILITY = 6, NATIVE_OPERATION = 7, NATIVE_RESULT = 8, NATIVE_CANCEL = 9, AUTH_CALLBACK = 10;
+    static final int ATTACH = 1, STOP = 2, STATE = 3, BROWSER = 4, BROWSER_RESULT = 5, VISIBILITY = 6, AUTH_CALLBACK = 7;
     private static final long BACKGROUND_WINDOW_MILLIS = 10 * 60 * 1000L;
     private static final String BROWSER_CHANNEL = "browser-login";
     private static final int BROWSER_NOTIFICATION = 1;
@@ -62,14 +60,12 @@ public final class EngineService extends Service {
                 if (!data.getBoolean("visible")) main.postDelayed(expire, BACKGROUND_WINDOW_MILLIS);
                 return true;
             case BROWSER_RESULT:
-            case NATIVE_RESULT:
                 if (!generation.equals(data.getString("generation"))) return true;
                 String id = data.getString("id", "");
-                if (message.what == BROWSER_RESULT) finishBrowserLaunch(id, data.getBoolean("ok"));
+                finishBrowserLaunch(id, data.getBoolean("ok"));
                 try {
-                    JSONObject result = message.what == NATIVE_RESULT ? new JSONObject(data.getString("result", "{}"))
-                            : data.getBoolean("ok") ? new JSONObject().put("ok", true)
-                            : NativeCapabilities.error("unavailable", "System browser could not be opened");
+                    JSONObject result = data.getBoolean("ok") ? new JSONObject().put("ok", true)
+                            : requestError("unavailable", "System browser could not be opened");
                     respond(id, result);
                 } catch (Exception error) { Log.e("OwnDsh", "native response failed", error); }
                 return true;
@@ -135,8 +131,7 @@ public final class EngineService extends Service {
                         .put("home", home.getPath()).put("workspace", workspace.getPath())
                         .put("native", new JSONObject().put("flockPath", getApplicationInfo().sourceDir + "!/lib/arm64-v8a/libowndsh_flock.so")
                                 .put("publication", "renameat2").put("publishPath", getApplicationInfo().sourceDir + "!/lib/arm64-v8a/libowndsh_fs.so")
-                                .put("authorizationCallbackUri", AuthorizationCallback.URI)
-                                .put("imageCodecPath", getApplicationInfo().sourceDir + "!/lib/arm64-v8a/libowndsh_node.so")).toString());
+                                .put("authorizationCallbackUri", AuthorizationCallback.URI)).toString());
                 main.post(this::poll);
                 int code = NodeBridge.start(new File(engine, "bootstrap.mjs").getPath(), config.getPath(), home.getPath());
                 main.post(() -> fail("Node exited with status " + code));
@@ -185,6 +180,9 @@ public final class EngineService extends Service {
         return event != null && !phase.equals("failed") && !phase.equals("stopping")
                 && generation.equals(event.optString("generation")) && System.currentTimeMillis() < event.optLong("deadline") && requestFile(id).isFile();
     }
+    private static JSONObject requestError(String code, String message) throws org.json.JSONException {
+        return new JSONObject().put("ok", false).put("error", new JSONObject().put("code", code).put("message", message));
+    }
     private void respond(String id, JSONObject result) throws Exception {
         if (!live(id) || answeredRequests.contains(id)) return;
         result.put("generation", generation);
@@ -216,7 +214,6 @@ public final class EngineService extends Service {
             Map.Entry<String, JSONObject> item = prior.next();
             if (!live(item.getKey())) {
                 finishBrowserLaunch(item.getKey(), false);
-                Bundle cancel = new Bundle(); cancel.putString("generation", generation); cancel.putString("id", item.getKey()); send(NATIVE_CANCEL, cancel);
                 new File(runDirectory, "browser-" + item.getKey() + ".response").delete();
                 new File(runDirectory, "browser-" + item.getKey() + ".response.tmp").delete();
                 if (!requestFile(item.getKey()).isFile()) { answeredRequests.remove(item.getKey()); prior.remove(); }
@@ -236,13 +233,11 @@ public final class EngineService extends Service {
                 long deadline = ((Number) rawDeadline).longValue(), now = System.currentTimeMillis();
                 if (deadline <= now) continue;
                 String kind = event.optString("kind");
-                long limit = kind.equals("authorization-callback") ? 300000 : kind.equals("browser") ? 30000 : 120000;
+                long limit = kind.equals("authorization-callback") ? 300000 : 30000;
                 if (deadline > now + limit || ((Number) rawDeadline).doubleValue() != deadline) throw new IllegalArgumentException("Invalid request deadline");
                 nativeRequests.put(id, event);
                 Set<String> allowed = new HashSet<>(Arrays.asList("generation", "id", "kind", "deadline"));
                 if (kind.equals("browser")) allowed.add("url");
-                if (kind.equals("mobile-operation")) allowed.addAll(Arrays.asList("operation", "arguments"));
-                if (kind.equals(PageBrowser.KIND)) allowed.addAll(Arrays.asList("session", "arguments"));
                 if (kind.equals("authorization-callback")) allowed.add("state");
                 Iterator<String> keys = event.keys();
                 while (keys.hasNext()) if (!allowed.contains(keys.next())) throw new IllegalArgumentException("Unexpected request field");
@@ -250,29 +245,23 @@ public final class EngineService extends Service {
                     if (!AuthorizationCallback.validState(event.opt("state"))) throw new IllegalArgumentException("Invalid authorization state");
                     continue;
                 }
-                if (kind.equals("capabilities")) { respond(id, new JSONObject().put("ok", true).put("data", NativeCapabilities.discovery())); continue; }
-                if (kind.equals("device-info")) {
-                    respond(id, foreground ? new JSONObject().put("ok", true).put("data", NativeCapabilities.deviceInfo(this))
-                            : NativeCapabilities.error("not_foreground", "OwnDsh must be in the foreground")); continue;
-                }
-                Bundle data = new Bundle(); data.putString("generation", generation); data.putString("id", id); data.putLong("deadline", deadline);
-                if (kind.equals("mobile-operation") || kind.equals(PageBrowser.KIND)) {
-                    data.putString("event", event.toString());
-                    send(NATIVE_OPERATION, data);
-                }
-                else if (kind.equals("browser")) {
+                if (kind.equals("browser")) {
+                    Bundle data = new Bundle();
+                    data.putString("generation", generation);
+                    data.putString("id", id);
+                    data.putLong("deadline", deadline);
                     String url = event.getString("url");
                     if (!protectBrowserWindow(id)) {
-                        respond(id, NativeCapabilities.error("unavailable", "Browser login cannot continue in the background"));
+                        respond(id, requestError("unavailable", "Browser login cannot continue in the background"));
                         continue;
                     }
                     data.putString("url", url); send(BROWSER, data);
                 }
-                else respond(id, NativeCapabilities.error("invalid_argument", "Unknown native request kind"));
+                else respond(id, requestError("invalid_argument", "Unknown native request kind"));
             } catch (Exception invalid) {
                 try {
                     if (!nativeRequests.containsKey(id)) nativeRequests.put(id, new JSONObject().put("generation", generation).put("deadline", System.currentTimeMillis() + 1000));
-                    respond(id, NativeCapabilities.error("invalid_argument", "Invalid native request"));
+                    respond(id, requestError("invalid_argument", "Invalid native request"));
                 } catch (Exception failure) { Log.e("OwnDsh", "native request rejected", failure); }
             }
         }

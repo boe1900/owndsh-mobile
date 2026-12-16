@@ -26,7 +26,7 @@ Service 独占 BrowserWindowLease 和最长10分钟的硬期限。交接前先 s
 
 保护期间显示可返回应用的低优先级通知；图标复用透明白鲸，不为登录另行请求通知权限。pending 请求失败/取消只撤销自身，不能释放已打开窗口；成功交接后删除原30秒传输文件不会结束网页登录保护。返回应用前台、窗口到期、引擎失败/停止/销毁统一 stopForeground 和 stopSelf；返回后由 Activity 绑定继续持有同代引擎。Android 15 dataSync 系统超时调用相同停止路径。保护窗口不延长既有后台上限，也不修改插件 PKCE、令牌交换或授权超时。
 
-Android 企业 callback 工厂仅在宿主广告固定 URI 时启用，iOS/MCP 保持 loopback。Node 在打开浏览器前原子发布五分钟以内的 authorization-callback 请求，继续持有 state/verifier/取消/结果。浏览器以 com.owndsh.mobile://oauth/callback 先唤醒 Activity；Activity 清除 Intent 中的 URI，至多在内存排队一个回调，绑定就绪后经私有 Messenger 携带当前 generation 交付。Service 先扫描已发布请求，再匹配 live/state，并拒绝旧代、无活动、过期、取消和重复应答。原生不持有 verifier/令牌，回调不保留在启动 Intent、实例保存状态、WebView 或日志。唤醒后由原 Node 继续令牌交换、注册与 bootstrap，FGS 只负责既有有界窗口，不靠网络轮询防冻结。
+企业插件仅在宿主声明固定 URI 时启用 Android 回调，iOS/MCP 保持 loopback。宿主在打开浏览器前原子发布五分钟以内的 authorization-callback 请求。插件持有 state、verifier 和授权结果，并负责取消。浏览器以 com.owndsh.mobile://oauth/callback 先唤醒 Activity；Activity 清除 Intent 中的 URI，至多在内存排队一个回调，绑定就绪后经私有 Messenger 携带当前 generation 交付。Service 先扫描已发布请求，再匹配 live/state，并拒绝旧代、无活动、过期、取消和重复应答。原生不持有 verifier/令牌，回调不保留在启动 Intent、实例保存状态、WebView 或日志。唤醒后由原 Node 继续令牌交换、注册与 bootstrap，FGS 只负责既有有界窗口，不靠网络轮询防冻结。
 
 ## 页面恢复边界
 
@@ -36,7 +36,7 @@ HTTP 错误保留目标并显示只读中断说明，重新进入前台后再尝
 
 ## 验证入口
 
-`scripts/build.py` 执行真实 NSH 遮罩、JVM 恢复/浏览器租约/严格授权解析，以及 Node 真实私有文件授权回归，再编译 APK。回归覆盖发布先于交接、成功/拒绝、错 state、重复/未知/编码字段、取消/超时与旧代响应。Binder、Renderer、OEM 冻结、原生回调唤醒和 UI 重建后交付同代引擎须在 Android 真机验证；编译不代表设备验收。
+`scripts/build.py` 执行真实 NSH 遮罩、JVM 恢复/浏览器租约/严格授权解析，以及 Node 私有文件 IPC 和宿主回归，再编译 APK。移动端回归覆盖发布先于交接、系统回调过滤、取消、超时与旧代响应。企业插件单独测试 PKCE、拒绝授权、错 state、重复和未知字段。Binder、Renderer、OEM 冻结、原生回调唤醒和 UI 重建后交付同代引擎须在 Android 真机验证；编译不代表设备验收。
 
 ### OPPO 真机验收
 

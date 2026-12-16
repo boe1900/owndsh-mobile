@@ -1,0 +1,8 @@
+{
+  "name": "owndsh-android-runtime",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@img/sharp-wasm32": "0.35.5"
+  }
+}

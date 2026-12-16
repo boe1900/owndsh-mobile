@@ -1,17 +1,20 @@
 /**
- * [INPUT]: 依赖锁定 DSH profile-boot、官方 connection Cookie 交换与 native-request 私有代次传输
- * [OUTPUT]: 启动并核验真实 Web profile；按宿主绑定启用 Android 图片、文件和原生授权回调
+ * [INPUT]: 依赖实际安装的包版本、DSH profile-boot、官方 webserver/entry-url、Cookie 交换与 native-request 私有代次传输
+ * [OUTPUT]: 启动并核验真实 Web profile；装配宿主环境、官方 chat 与系统浏览器交接
  * [POS]: mobile/engine 的跨平台入口；平台只提供路径、浏览器和回调交付，不拥有 DSH 会话或认证令牌
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import { Context } from '@deepseek-ai/cordis';
+import harnessPackage from '@deepseek-ai/dsh/package.json' with { type: 'json' };
+import pluginPackage from 'owndsh-plugin/package.json' with { type: 'json' };
 import { mkdir, readFile, writeFile, rename, open, realpath } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createNativeRequester } from './native-request.mjs';
-import { createNativeAuthorizationCallback } from './native-authorization.mjs';
+import { configureHost } from './host.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { parseRuntimeConfig } from './runtime-config.mjs';
-import { configureNativeStorage, publishExclusive, verifyNativeStorage } from './native-storage.mjs';
+import { configureNativeStorage, verifyNativeStorage } from './native-storage.mjs';
 
 const [configPath] = process.argv.slice(2);
 const config = parseRuntimeConfig(JSON.parse(await readFile(configPath, 'utf8')));
@@ -34,29 +37,12 @@ async function writeAtomic(name, value) {
 async function publish(state) { await writeAtomic('state.json', { generation, ...state }); }
 
 const requestNative = createNativeRequester({ generation, runDirectory });
-globalThis[Symbol.for('owndsh.mobile.request')] = requestNative;
-if (config.native.authorizationCallbackUri) {
-  globalThis[Symbol.for('owndsh.mobile.startAuthorizationCallback')] = (options, PkceLoopbackError) => createNativeAuthorizationCallback(options, PkceLoopbackError, requestNative);
-}
-globalThis[Symbol.for('owndsh.mobile.openSystemBrowser')] = async (url, signal) => {
-  const parsed = new URL(url);
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('Unsupported browser URL');
-  await requestNative('browser', { url }, signal);
-};
+configureHost(requestNative, config.native.authorizationCallbackUri);
 
 try {
   await publish({ phase: 'starting' });
-  configureNativeStorage(config.native);
-  globalThis[Symbol.for('owndsh.mobile.publishExclusive')] = publishExclusive;
+  const platformPatch = await configureNativeStorage(config.native);
   const nativeStorage = await verifyNativeStorage(runDirectory);
-  const attachmentsEnabled = config.native.imageCodecPath !== undefined;
-  if (attachmentsEnabled) {
-    const module = { exports: {} };
-    process.dlopen(module, config.native.imageCodecPath);
-    const { inspect, encode } = module.exports;
-    if (typeof inspect !== 'function' || typeof encode !== 'function') throw new Error('Invalid Android image codec binding');
-    globalThis[Symbol.for('owndsh.mobile.imageCodec')] = { inspect, encode };
-  }
   if (config.runtimeTest) {
     const { tryLockExclusive } = await import('@deepseek-ai/node-addon-system/flock');
     const held = await open(join(runDirectory, 'worker-held.lock'), 'a');
@@ -76,15 +62,7 @@ try {
   initProfile(profileDirectory, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'owndsh-plugin']);
   const overlay = join(runDirectory, 'mobile.patch.yml');
   const overlaySource = await readFile(join(root, 'mobile.patch.yml'), 'utf8');
-  await writeFile(overlay, overlaySource
-    .replace('MOBILE_SHELL_FILE', pathToFileURL(join(root, 'unavailable-shell.mjs')).href)
-    .replace('MOBILE_NATIVE_TOOL_FILE', pathToFileURL(join(root, 'mobile-native/index.mjs')).href)
-    .replace('MOBILE_ATTACHMENTS_FILE', pathToFileURL(join(root, attachmentsEnabled ? 'android-attachments.mjs' : 'text-only-attachments.mjs')).href)
-    .replace('MOBILE_ATTACHMENTS_DISABLED', String(!attachmentsEnabled))
-    .replace('MOBILE_ATTACHMENTS_ENABLED', String(attachmentsEnabled))
-    .replace('MOBILE_ATTACHMENTS_INSTRUCTIONS', attachmentsEnabled
-      ? 'Use attached images and read_image when the model supports images. Read attached text files through their supplied file references.'
-      : 'Attachments and workspace image reading are unavailable.'));
+  await writeFile(overlay, overlaySource.replace('MOBILE_HOST_FILE', pathToFileURL(join(root, 'host.mjs')).href));
   const anchor = join(root, 'package.json');
   const profile = loadProfileDirectory('owndsh-mobile', profileDirectory, anchor);
   if (profile.skippedBundles.length) throw new Error(JSON.stringify(profile.skippedBundles));
@@ -92,32 +70,36 @@ try {
     profile: 'mobile',
     environment: createLaunchEnvironmentSnapshot([{ source: 'process', values: process.env }]),
     resolvedProfile: { profile, installAnchor: anchor },
-    patchFiles: [overlay],
+    patchFiles: platformPatch ? [overlay, platformPatch] : [overlay],
     args: ['--host', '127.0.0.1', '--port', '0', '--no-open'],
   });
   await ctx.loader.await();
-  await auditStartupEntries(ctx.root, 'owndsh-mobile', () => {});
-  for (const service of ['enterprisePlatform', 'connection', 'webServer', 'sessionController', 'attachments', 'agentPresets']) {
+  await auditStartupEntries(ctx[Context.root], 'owndsh-mobile', () => {});
+  for (const service of ['owndshHost', 'enterprisePlatform', 'connection', 'webServer', 'sessionController', 'attachments', 'agentPresets']) {
     if (!ctx.get(service)) throw new Error(`Required DSH/OwnDsh service did not activate: ${service}`);
   }
-  const mobilePreset = (await ctx.agentPresets.compositionInventory()).find(preset => preset.id === 'mobile');
-  if (!mobilePreset || mobilePreset.broken !== undefined) throw new Error(`Mobile preset is unavailable: ${mobilePreset?.broken ?? 'missing'}`);
+  const chatPreset = (await ctx.agentPresets.compositionInventory()).find(preset => preset.id === 'chat');
+  if (!chatPreset || chatPreset.broken !== undefined) throw new Error(`Official chat preset is unavailable: ${chatPreset?.broken ?? 'missing'}`);
   await ctx.enterprisePlatform.installation;
   await ctx.workspaceRegistry.initializeDefault(async () => workspace);
-  globalThis[Symbol.for('owndsh.mobile.authorizeLocal')] = request => !('rejection' in ctx.connection.admit(request));
   const origin = ctx.webServer.getOrigin();
-  const exchange = await fetch(ctx.connection.authenticatedUrl(origin), { redirect: 'manual' });
+  const entries = [];
+  ctx.emit(ctx.webServer, 'webserver/entry-url', origin, entries);
+  const entry = entries.find(item => item.open);
+  if (!entry || new URL(entry.url).origin !== new URL(origin).origin) throw new Error('Missing local DSH browser entry');
+  const exchange = await fetch(entry.url, { redirect: 'manual' });
   const cookie = exchange.headers.get('set-cookie');
   if (exchange.status !== 303 || !cookie) throw new Error(`DSH browser authentication exchange failed: ${exchange.status}`);
   const page = await fetch(origin, { headers: { cookie: cookie.split(';', 1)[0] } });
   if (!page.ok || !(await page.text()).includes('__DSH_BOOT__')) throw new Error('Official DSH WebUI HTTP readiness check failed');
   const statusUrl = new URL('/enterprise/api/v1/local/status', origin);
   const unauthorized = await fetch(statusUrl);
-  if (unauthorized.status !== 403) throw new Error('OwnDsh local API admitted an unauthenticated request');
+  if (unauthorized.status !== 401) throw new Error(`Unexpected anonymous local API status: ${unauthorized.status}`);
   const authorized = await fetch(statusUrl, { headers: { cookie: cookie.split(';', 1)[0] } });
-  if (!authorized.ok || (await authorized.json()).data.bundleVersion !== '0.1.0-beta.23') throw new Error('OwnDsh authenticated local API is unavailable');
-  await publish({ phase: 'ready', origin, cookie, node: process.version, harness: '0.2.2-rc.5', plugin: '0.1.0-beta.23', nativeStorage, pid: process.pid });
-  process.stderr.write(`OWNDSH_READY ${JSON.stringify({ generation, origin, node: process.version, harness: '0.2.2-rc.5', plugin: '0.1.0-beta.23' })}\n`);
+  const versions = { node: process.version, harness: harnessPackage.version, plugin: pluginPackage.version };
+  if (!authorized.ok || (await authorized.json()).data.bundleVersion !== versions.plugin) throw new Error('OwnDsh authenticated local API is unavailable');
+  await publish({ phase: 'ready', origin, cookie, ...versions, nativeStorage, pid: process.pid });
+  process.stderr.write(`OWNDSH_READY ${JSON.stringify({ generation, origin, ...versions })}\n`);
 } catch (error) {
   process.stderr.write('OWNDSH_FAILED runtime initialization failed\n');
   await publish({ phase: 'failed', reason: 'runtime initialization failed' });

@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 NshView、WebView、私有 Messenger、AuthorizationCallback、AttachmentPicker、PageBrowser 与系统能力 owner
- * [OUTPUT]: 自动恢复 DSH；固定企业回调经当前绑定交付，本机文件选择绑定发起页面，轻浏览器绑定发起会话
+ * [INPUT]: 依赖 NshView、WebView、私有 Messenger、AuthorizationCallback 和 AttachmentPicker
+ * [OUTPUT]: 自动恢复 DSH；仅向当前页面交付系统选取的文档，固定企业回调经当前绑定交付
  * [POS]: mobile Android UI owner，独占当前绑定、网页和唯一恢复任务；Service 继续独占 Node
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -17,9 +17,6 @@ import android.view.*;
 import android.webkit.*;
 import android.widget.*;
 import com.longbridge.nsh.NshView;
-import com.owndsh.mobile.browser.PageBrowser;
-import com.owndsh.mobile.capabilities.NativeCapabilities;
-import org.json.JSONObject;
 import java.io.File;
 import java.util.*;
 
@@ -35,10 +32,8 @@ public final class MainActivity extends Activity {
     private FrameLayout layout;
     private NshView shell;
     private WebView web;
-    private NativeCapabilities capabilities;
-    private AttachmentPicker attachmentPicker;
-    private PageBrowser pageBrowser;
     private Binding binding;
+    private AttachmentPicker attachmentPicker;
     private WebBackForwardList pageHistory;
     private Recovery recovery = Recovery.NONE;
     private long retryAt, pageEpoch;
@@ -75,8 +70,6 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        capabilities = new NativeCapabilities(this, () -> binding != null && !binding.stopping && binding.binder != null && binding.binder.isBinderAlive());
-        pageBrowser = new PageBrowser(this, this::sendVisibility);
         attachmentPicker = new AttachmentPicker(this, saved == null ? 0 : saved.getInt("nextAttachmentRequest"));
         String incoming = getIntent().getDataString();
         getIntent().setData(null);
@@ -178,10 +171,10 @@ public final class MainActivity extends Activity {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 Binding owner = binding;
                 String document = view.getUrl();
-                if (!resumed || !committed || !acceptsAttachmentPicker(view, owner, document)) {
+                if (!resumed || !acceptsDocuments(view, owner, document)) {
                     callback.onReceiveValue(null);
                 } else {
-                    attachmentPicker.open(callback, params, () -> acceptsAttachmentPicker(view, owner, document));
+                    attachmentPicker.open(callback, params, () -> acceptsDocuments(view, owner, document));
                 }
                 return true;
             }
@@ -189,12 +182,11 @@ public final class MainActivity extends Activity {
         return result;
     }
 
-    private boolean acceptsAttachmentPicker(WebView view, Binding owner, String document) {
-        if (document == null || owner == null || owner != binding || owner.binder == null
-                || !owner.binder.isBinderAlive() || !activePage(view, document)
-                || !document.equals(view.getUrl())) return false;
-        String path = Uri.parse(document).getPath();
-        return path == null || !(path.equals("/enterprise/remote/views") || path.startsWith("/enterprise/remote/views/"));
+    private boolean acceptsDocuments(WebView view, Binding owner, String document) {
+        // 选择器的结果可能先于 onResume 到达，此处只检查原页面与引擎是否仍然有效。
+        return committed && !pageFailed && document != null && owner != null && owner == binding
+                && owner.binder != null && owner.binder.isBinderAlive()
+                && activePage(view, document) && document.equals(view.getUrl());
     }
 
     private boolean activePage(WebView view, String url) {
@@ -255,17 +247,12 @@ public final class MainActivity extends Activity {
         if (owner != binding || owner.stopping) return;
         Log.e("OwnDsh", "engine failed: " + detail);
         owner.stopping = true;
-        capabilities.invalidate();
-        pageBrowser.invalidate();
-        attachmentPicker.invalidate();
         showOverlay("recovering");
         schedule(Recovery.ENGINE, policy.failed(SystemClock.uptimeMillis()));
         send(owner, EngineService.STOP, new Bundle());
     }
     private void died(Binding owner) {
         if (owner != binding) return;
-        capabilities.invalidate();
-        pageBrowser.invalidate();
         boolean expected = owner.stopping;
         if (owner.deathLinked) { owner.binder.unlinkToDeath(owner, 0); owner.deathLinked = false; }
         if (owner.bound) { owner.bound = false; unbindService(owner); }
@@ -284,15 +271,12 @@ public final class MainActivity extends Activity {
         if (incoming.isEmpty() || !owner.generation.isEmpty() && !owner.generation.equals(incoming)) return true;
         if (message.what == EngineService.STATE) {
             owner.generation = incoming;
-            capabilities.generation(incoming);
             String phase = data.getString("phase", "failed");
             if (owner.stopping) return true;
             owner.phase = phase;
             if (phase.equals("failed")) { failEngine(owner, data.getString("reason", "")); return true; }
             if (phase.equals("stopping")) {
                 owner.stopping = true;
-                capabilities.invalidate();
-                pageBrowser.invalidate();
                 policy.interrupted(SystemClock.uptimeMillis());
                 showOverlay("recovering");
                 schedule(Recovery.ENGINE, 0);
@@ -319,26 +303,6 @@ public final class MainActivity extends Activity {
             File request = new File(getCacheDir(), "run-" + incoming + "/browser-" + data.getString("id") + ".request");
             result.putBoolean("ok", visible && System.currentTimeMillis() < data.getLong("deadline") && request.isFile() && openExternal(data.getString("url", ""), true));
             send(owner, EngineService.BROWSER_RESULT, result);
-            return true;
-        }
-        if (message.what == EngineService.NATIVE_CANCEL) {
-            String id = data.getString("id", "");
-            capabilities.cancel(id);
-            pageBrowser.cancel(id);
-            return true;
-        }
-        if (message.what == EngineService.NATIVE_OPERATION && !owner.stopping && !owner.generation.isEmpty()) {
-            try {
-                JSONObject event = new JSONObject(data.getString("event", "{}"));
-                NativeCapabilities.Completion completion = value -> {
-                    if (destroyed || binding != owner || owner.stopping || !owner.generation.equals(incoming)) return;
-                    Bundle result = new Bundle(); result.putString("generation", incoming); result.putString("id", data.getString("id")); result.putString("result", value.toString());
-                    send(owner, EngineService.NATIVE_RESULT, result);
-                };
-                if (PageBrowser.KIND.equals(event.optString("kind"))) {
-                    pageBrowser.request(event, incoming, owner.binder, resumed && committed, completion);
-                } else capabilities.request(event, completion);
-            } catch (org.json.JSONException invalid) { Log.e("OwnDsh", "invalid native IPC", invalid); }
             return true;
         }
         return false;
@@ -403,6 +367,7 @@ public final class MainActivity extends Activity {
     }
     private void showOverlay(String phase) {
         committed = false;
+        attachmentPicker.invalidate();
         displayPhase = phase;
         shell.setVisibility(View.VISIBLE);
         publish();
@@ -425,7 +390,7 @@ public final class MainActivity extends Activity {
     }
     private void sendVisibility() {
         if (binding == null) return;
-        Bundle data = new Bundle(); data.putBoolean("visible", visible || pageBrowser.visible());
+        Bundle data = new Bundle(); data.putBoolean("visible", visible);
         data.putBoolean("foreground", resumed);
         send(binding, EngineService.VISIBILITY, data);
     }
@@ -467,7 +432,6 @@ public final class MainActivity extends Activity {
         if (destroyed) return;
         visible = true;
         resumed = true;
-        capabilities.foreground(true);
         sendVisibility();
         if (recovery != Recovery.NONE) {
             if (recovery != Recovery.PAGE_TIMEOUT) retryAt = SystemClock.uptimeMillis();
@@ -478,16 +442,11 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         resumed = false;
-        capabilities.foreground(false);
         sendVisibility();
         super.onPause();
     }
     @Override protected void onActivityResult(int code, int result, Intent data) {
-        if (!attachmentPicker.activityResult(code, result, data) && !capabilities.activityResult(code, result, data))
-            super.onActivityResult(code, result, data);
-    }
-    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
-        if (!capabilities.permissionResult(code, grants)) super.onRequestPermissionsResult(code, permissions, grants);
+        if (!attachmentPicker.activityResult(code, result, data)) super.onActivityResult(code, result, data);
     }
     @Override protected void onStop() {
         visible = false;
@@ -496,16 +455,14 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
     @Override protected void onSaveInstanceState(Bundle saved) {
+        saved.putInt("nextAttachmentRequest", attachmentPicker.nextRequest());
         saved.putString("target", target);
         saved.putStringArrayList("backTargets", savedBackTargets());
-        saved.putInt("nextAttachmentRequest", attachmentPicker.nextRequest());
         super.onSaveInstanceState(saved);
     }
     @Override protected void onDestroy() {
         destroyed = true;
         authorization.clear();
-        capabilities.destroy();
-        pageBrowser.invalidate();
         attachmentPicker.invalidate();
         pageEpoch++;
         main.removeCallbacksAndMessages(null);

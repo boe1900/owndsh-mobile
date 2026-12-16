@@ -1,5 +1,5 @@
-# [INPUT]: 同一 npm lock、共享 engine/shell、按平台选择的上游适配与专属 build 暂存、锁定 NSH CLI
-# [OUTPUT]: 生成 engine.zip、依赖摘要、原生排除清单和 Android 页面控制器资产
+# [INPUT]: versions.json、同一 npm lock、共享 engine/shell、可选宿主运行库和独立 build 暂存、锁定 NSH CLI
+# [OUTPUT]: 校验实装版本和远程 Worker，生成 engine.zip、依赖摘要、原生排除清单
 # [POS]: 两端仅共享真正相同的载荷准备；不拥有 SDK、签名或平台编译
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 import hashlib, json, pathlib, shutil, subprocess, zipfile
@@ -33,29 +33,35 @@ def prepare_payload(root, platform, build, nsh, node, env, skip_install=False):
     run(['python3', '-m', 'unittest', 'discover', '-s', root / 'scripts', '-p', '*_test.py'])
     if not skip_install:
         run([pathlib.Path(node).with_name('npm'), 'ci', '--ignore-scripts', '--omit=optional', '--os=' + ('android' if platform == 'android' else 'darwin'), '--cpu=arm64', '--registry=https://registry.npmjs.org'], cwd=stage)
-    run([node, root / 'scripts/prepare-engine.mjs', stage, platform])
-    run([node, root / 'scripts/prepare-engine.mjs', stage, platform])
-    engine_tests = ['text-only-attachments.test.mjs', 'runtime-config.test.mjs', 'native-request.test.mjs', 'native-authorization.test.mjs', 'mobile-native/index.test.mjs']
-    if platform == 'android': engine_tests.append('android-attachments.test.mjs')
-    run([node, '--test', *(stage / name for name in engine_tests)])
+    runtime = root / 'platforms' / platform / 'runtime'
+    if (runtime / 'package-lock.json').is_file():
+        host = stage / 'platform'
+        shutil.copytree(runtime, host, ignore=shutil.ignore_patterns('node_modules', 'CLAUDE.md'))
+        run([pathlib.Path(node).with_name('npm'), 'ci', '--ignore-scripts', '--omit=optional', '--no-audit', '--no-fund'], cwd=host)
+    versions = json.loads((root / 'versions.json').read_text())
+    for package, key in [('@deepseek-ai/dsh', 'harness'), ('owndsh-plugin', 'ownDshPlugin')]:
+        installed = json.loads((stage / 'node_modules' / package / 'package.json').read_text())
+        if installed['version'] != versions[key]:
+            raise SystemExit(f'{package} version differs from versions.json')
+    engine_tests = sorted(stage.glob('*.test.mjs')) + sorted((stage / 'platform').glob('*.test.mjs'))
+    run([node, '--test', *engine_tests])
     run([nsh, 'test', root / 'shell'])
     assets = build / platform / 'assets'
     if assets.exists(): shutil.rmtree(assets)
     assets.mkdir(parents=True)
     shutil.copytree(root / 'licenses', assets / 'licenses')
-    if platform == 'android':
-        run([node, root / 'scripts/build-page-controller.mjs', stage, assets])
     run([nsh, 'build', root / 'shell', '--release', '--out', assets / 'nsh'])
     excluded = []
     with zipfile.ZipFile(assets / 'engine.zip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path in sorted(stage.rglob('*')):
             if not path.is_file(): continue
             relative = path.relative_to(stage)
-            if relative.parts[:3] == ('node_modules', '@page-agent', 'page-controller') or relative.parts[:2] == ('node_modules', 'ai-motion') or relative.as_posix() == 'mobile-native/page-controller.js': continue
             content = path.read_bytes()
             if native_binary(relative, content[:8]):
                 excluded.append({'path': str(relative), 'sha256': digest(path)})
                 continue
+            if path.name in ('package-lock.json', '.package-lock.json'): continue
+            if len(relative.parts) == 1 and path.suffix in ('.tgz', '.md'): continue
             if path.suffix in ('.map', '.ts', '.tsx') or path.name.endswith('.test.mjs') or 'node_modules/.bin/' in str(relative): continue
             info = zipfile.ZipInfo(str(relative), (1980, 1, 1, 0, 0, 0))
             info.external_attr = 0o100644 << 16

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 Node 私有文件、UUID 和 AbortSignal；宿主按同一 generation 与 deadline 应答
- * [OUTPUT]: 提供有界 requestNative 与发布确认；仅授权回调可等待五分钟，取消和超时撤销请求租约
+ * [OUTPUT]: 提供有界系统浏览器请求 与发布确认；仅授权回调可等待五分钟，取消和超时撤销请求租约
  * [POS]: 共享引擎的传输边界；不注册工具、不决定权限，browser 文件名保持双端兼容
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -13,10 +13,11 @@ export class NativeRequestError extends Error {
   constructor(code, message) { super(message); this.name = 'NativeRequestError'; this.code = code; }
 }
 
-export function createNativeRequester({ generation, runDirectory, timeout = 120000, pollInterval = 100 }) {
+export function createNativeRequester({ generation, runDirectory, timeout = 30000, pollInterval = 100 }) {
   return async function requestNative(kind, data = {}, signal = new AbortController().signal, options = {}) {
     signal.throwIfAborted();
-    const limit = kind === 'authorization-callback' ? 300000 : kind === 'browser' ? 30000 : 120000;
+    if (kind !== 'browser' && kind !== 'authorization-callback') throw new TypeError('Unsupported host request');
+    const limit = kind === 'authorization-callback' ? 300000 : 30000;
     const budget = options.timeoutMs ?? timeout;
     if (!Number.isSafeInteger(budget) || budget <= 0) throw new TypeError('Invalid native request timeout');
     const id = randomUUID();
